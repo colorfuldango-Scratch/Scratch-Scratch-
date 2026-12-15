@@ -24,14 +24,43 @@ OPCODE_MAP = {
     "control_forever": "21",
 }
 
-def encode_project(target_project_id):
-    """②のproject.jsonを取得して、クラウド変数で送れる数字の羅列に変換する"""
-    url = f"https://projects.scratch.mit.edu/{target_project_id}"
-    res = requests.get(url)
-    if res.status_code != 200:
-        return "999"
+def fetch_project_json(target_project_id, session=None):
+    """Scratch APIからproject_tokenを取得してproject.jsonをダウンロードする"""
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "application/json"
+    }
+    
+    # 1. メタデータAPIから project_token を取得
+    meta_url = f"https://api.scratch.mit.edu/projects/{target_project_id}"
+    meta_res = requests.get(meta_url, headers=headers)
+    print(f"APIステータス: {meta_res.status_code}", flush=True)
+    
+    if meta_res.status_code == 200:
+        token = meta_res.json().get("project_token")
+        if token:
+            proj_url = f"https://projects.scratch.mit.edu/{target_project_id}?token={token}"
+            proj_res = requests.get(proj_url, headers=headers)
+            print(f"project.json取得ステータス: {proj_res.status_code}", flush=True)
+            if proj_res.status_code == 200:
+                return proj_res.json()
 
-    data = res.json()
+    # 2. フォールバック：scratchattachのsession経由で取得を試みる
+    if session is not None:
+        try:
+            proj = session.connect_project(int(target_project_id))
+            return proj.raw_json()
+        except Exception as e:
+            print(f"session経由の取得も失敗: {e}", flush=True)
+
+    return None
+
+def encode_project(target_project_id, session=None):
+    """②のproject.jsonを取得して、クラウド変数で送れる数字の羅列に変換する"""
+    data = fetch_project_json(target_project_id, session)
+    if not data:
+        return "999"  # プロジェクトが未共有・存在しない・取得失敗
+
     encoded_list = []
 
     for target in data.get("targets", []):
@@ -57,7 +86,7 @@ def encode_project(target_project_id):
                 encoded_list.append(code + val)
 
     result = "".join(encoded_list)
-    return result[:250] if result else "998"
+    return result[:250] if result else "998"  # 対応ブロックが1つもない場合は998
 
 def scratch_worker():
     """Scratchのクラウド変数を監視するループ"""
@@ -68,13 +97,12 @@ def scratch_worker():
             conn = session.connect_cloud(HOST_PROJECT_ID)
             print("クラウド変数への接続に成功！監視を開始します！", flush=True)
 
-            # 0.5秒ごとにクラウド変数 REQUEST_ID を確認する（バージョン違いの影響を受けない確実な方式）
             while True:
                 req_val = str(conn.get_var("REQUEST_ID"))
                 if req_val and req_val != "0" and req_val != "None":
                     print(f"プロジェクトID {req_val} の解析リクエストを受信！", flush=True)
                     
-                    encoded_data = encode_project(req_val)
+                    encoded_data = encode_project(req_val, session)
                     print(f"送信データ: {encoded_data}", flush=True)
                     
                     conn.set_var("PROGRAM_DATA", encoded_data)
