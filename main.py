@@ -66,23 +66,21 @@ def scratch_worker():
             print("session_id を使用してScratchに接続中...", flush=True)
             session = scratch3.login_by_id(SESSION_ID, username=USERNAME)
             conn = session.connect_cloud(HOST_PROJECT_ID)
-            events = scratch3.CloudEvents(HOST_PROJECT_ID)
+            print("クラウド変数への接続に成功！監視を開始します！", flush=True)
 
-            @events.event
-            def on_set(event):
-                if event.var == "REQUEST_ID" and str(event.value) != "0":
-                    target_id = str(event.value)
-                    print(f"プロジェクトID {target_id} の解析リクエストを受信！", flush=True)
+            # 0.5秒ごとにクラウド変数 REQUEST_ID を確認する（バージョン違いの影響を受けない確実な方式）
+            while True:
+                req_val = str(conn.get_var("REQUEST_ID"))
+                if req_val and req_val != "0" and req_val != "None":
+                    print(f"プロジェクトID {req_val} の解析リクエストを受信！", flush=True)
                     
-                    encoded_data = encode_project(target_id)
+                    encoded_data = encode_project(req_val)
                     print(f"送信データ: {encoded_data}", flush=True)
                     
                     conn.set_var("PROGRAM_DATA", encoded_data)
                     time.sleep(0.2)
                     conn.set_var("REQUEST_ID", "0")
-
-            print("クラウド変数の監視を開始しました！", flush=True)
-            events.start(thread=False)
+                time.sleep(0.5)
 
         except Exception as e:
             print(f"エラー発生、10秒後に再接続します: {e}", flush=True)
