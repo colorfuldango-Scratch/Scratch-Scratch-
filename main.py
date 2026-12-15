@@ -13,7 +13,6 @@ USERNAME = os.environ.get("SCRATCH_USERNAME")
 SESSION_ID = os.environ.get("SCRATCH_SESSION_ID")
 HOST_PROJECT_ID = "1451410788"  # ①のプロジェクトID
 
-# ブロックを独自の数値コードに変換する辞書
 OPCODE_MAP = {
     "event_whenflagclicked": "01",
     "motion_movesteps": "10",
@@ -30,22 +29,17 @@ def fetch_project_json(target_project_id, session=None):
         "User-Agent": "Mozilla/5.0",
         "Accept": "application/json"
     }
-    
-    # 1. メタデータAPIから project_token を取得
     meta_url = f"https://api.scratch.mit.edu/projects/{target_project_id}"
-    meta_res = requests.get(meta_url, headers=headers)
-    print(f"APIステータス: {meta_res.status_code}", flush=True)
+    meta_res = requests.get(meta_url, headers=headers, timeout=10)
     
     if meta_res.status_code == 200:
         token = meta_res.json().get("project_token")
         if token:
             proj_url = f"https://projects.scratch.mit.edu/{target_project_id}?token={token}"
-            proj_res = requests.get(proj_url, headers=headers)
-            print(f"project.json取得ステータス: {proj_res.status_code}", flush=True)
+            proj_res = requests.get(proj_url, headers=headers, timeout=10)
             if proj_res.status_code == 200:
                 return proj_res.json()
 
-    # 2. フォールバック：scratchattachのsession経由で取得を試みる
     if session is not None:
         try:
             proj = session.connect_project(int(target_project_id))
@@ -59,7 +53,7 @@ def encode_project(target_project_id, session=None):
     """②のproject.jsonを取得して、クラウド変数で送れる数字の羅列に変換する"""
     data = fetch_project_json(target_project_id, session)
     if not data:
-        return "999"  # プロジェクトが未共有・存在しない・取得失敗
+        return "999"
 
     encoded_list = []
 
@@ -86,34 +80,49 @@ def encode_project(target_project_id, session=None):
                 encoded_list.append(code + val)
 
     result = "".join(encoded_list)
-    return result[:250] if result else "998"  # 対応ブロックが1つもない場合は998
+    return result[:250] if result else "998"
 
 def scratch_worker():
-    """Scratchのクラウド変数を監視するループ"""
+    """HTTP監視＋送信時のみWebSocket接続する安定版ループ"""
+    session = None
+    last_heartbeat = 0
+
     while True:
         try:
-            print("session_id を使用してScratchに接続中...", flush=True)
-            session = scratch3.login_by_id(SESSION_ID, username=USERNAME)
-            conn = session.connect_cloud(HOST_PROJECT_ID)
-            print("クラウド変数への接続に成功！監視を開始します！", flush=True)
+            if session is None:
+                print("session_id を使用してScratchにログイン中...", flush=True)
+                session = scratch3.login_by_id(SESSION_ID, username=USERNAME)
+                print("ログイン完了！クラウド変数の監視を開始します！", flush=True)
 
-            while True:
-                req_val = str(conn.get_var("REQUEST_ID"))
-                if req_val and req_val != "0" and req_val != "None":
-                    print(f"プロジェクトID {req_val} の解析リクエストを受信！", flush=True)
-                    
-                    encoded_data = encode_project(req_val, session)
-                    print(f"送信データ: {encoded_data}", flush=True)
-                    
-                    conn.set_var("PROGRAM_DATA", encoded_data)
-                    time.sleep(0.2)
-                    conn.set_var("REQUEST_ID", "0")
+            # WebSocketではなくHTTP経由で最新のクラウド変数を取得（1分で切れない）
+            req_val = str(scratch3.get_var(HOST_PROJECT_ID, "REQUEST_ID"))
+
+            # 30秒ごとに生存ログを出す（止まっていないことの確認用）
+            if time.time() - last_heartbeat > 30:
+                print(f"[稼働中] 現在の REQUEST_ID = {req_val}", flush=True)
+                last_heartbeat = time.time()
+
+            if req_val and req_val != "0" and req_val != "None":
+                print(f"プロジェクトID {req_val} の解析リクエストを受信！", flush=True)
+                encoded_data = encode_project(req_val, session)
+                print(f"送信データ: {encoded_data}", flush=True)
+
+                # 書き込む瞬間だけ新しくクラウド接続を開く（切断エラー防止）
+                conn = session.connect_cloud(HOST_PROJECT_ID)
+                time.sleep(0.3)
+                conn.set_var("PROGRAM_DATA", encoded_data)
                 time.sleep(0.5)
+                conn.set_var("REQUEST_ID", "0")
+                conn.disconnect()
+                print("Scratchへの送信が完了しました！", flush=True)
+
+            time.sleep(1.0)
 
         except Exception as e:
-            print(f"エラー発生、10秒後に再接続します: {e}", flush=True)
+            print(f"エラー発生、5秒後に再試行します: {e}", flush=True)
             traceback.print_exc()
-            time.sleep(10)
+            session = None
+            time.sleep(5)
 
 @app.route("/")
 def health_check():
