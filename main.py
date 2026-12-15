@@ -1,17 +1,17 @@
 import os
+import json
 import time
 import traceback
 import threading
 import requests
-import scratchattach as scratch3
+import websocket
 from flask import Flask
 
 app = Flask(__name__)
 
-# --- 設定（Renderの環境変数から読み込む） ---
 USERNAME = os.environ.get("SCRATCH_USERNAME")
 SESSION_ID = os.environ.get("SCRATCH_SESSION_ID")
-HOST_PROJECT_ID = "1451410788"  # ①のプロジェクトID
+HOST_PROJECT_ID = "1451410788"
 
 OPCODE_MAP = {
     "event_whenflagclicked": "01",
@@ -24,58 +24,68 @@ OPCODE_MAP = {
 }
 
 def get_cloud_var_http(project_id, var_name):
-    """Scratch公式のクラウドログAPIから最新の変数値を取得する（切断されない）"""
-    url = f"https://clouddata.scratch.mit.edu/logs?projectid={project_id}&limit=20&offset=0"
-    headers = {"User-Agent": "Mozilla/5.0"}
-    res = requests.get(url, headers=headers, timeout=10)
+    """Scratch公式ログAPIから最新の値を取得"""
+    url = f"https://clouddata.scratch.mit.edu/logs?projectid={project_id}&limit=15&offset=0"
+    res = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
     if res.status_code == 200:
-        logs = res.json()
-        target_name = f"☁ {var_name}"
-        for entry in logs:
-            if entry.get("name") == target_name or entry.get("name") == var_name:
+        for entry in res.json():
+            if entry.get("name") in (f"☁ {var_name}", var_name):
                 return str(entry.get("value", "0"))
     return "0"
 
-def fetch_project_json(target_project_id, session=None):
-    """Scratch APIからproject_tokenを取得してproject.jsonをダウンロードする"""
-    headers = {
-        "User-Agent": "Mozilla/5.0",
-        "Accept": "application/json"
-    }
-    meta_url = f"https://api.scratch.mit.edu/projects/{target_project_id}"
-    meta_res = requests.get(meta_url, headers=headers, timeout=10)
-    
-    if meta_res.status_code == 200:
-        token = meta_res.json().get("project_token")
-        if token:
-            proj_url = f"https://projects.scratch.mit.edu/{target_project_id}?token={token}"
-            proj_res = requests.get(proj_url, headers=headers, timeout=10)
-            if proj_res.status_code == 200:
-                return proj_res.json()
+def set_cloud_vars_ws(project_id, updates):
+    """書き込む瞬間だけWebSocketを繋いで送信し即切断する（メモリ・切断対策）"""
+    ws = websocket.create_connection(
+        "wss://clouddata.scratch.mit.edu/",
+        header=[
+            f"Cookie: scratchsessionsid={SESSION_ID};",
+            "Origin: https://scratch.mit.edu",
+            "User-Agent: Mozilla/5.0"
+        ],
+        timeout=10
+    )
+    # ハンドシェイク送信
+    ws.send(json.dumps({
+        "method": "handshake",
+        "user": USERNAME,
+        "project_id": str(project_id)
+    }) + "\n")
+    time.sleep(0.2)
 
-    if session is not None:
-        try:
-            proj = session.connect_project(int(target_project_id))
-            return proj.raw_json()
-        except Exception as e:
-            print(f"session経由の取得も失敗: {e}", flush=True)
+    for var_name, val in updates.items():
+        ws.send(json.dumps({
+            "method": "set",
+            "user": USERNAME,
+            "project_id": str(project_id),
+            "name": f"☁ {var_name}",
+            "value": str(val)
+        }) + "\n")
+        time.sleep(0.25)
 
-    return None
+    ws.close()
 
-def encode_project(target_project_id, session=None):
-    """②のproject.jsonを取得して、クラウド変数で送れる数字の羅列に変換する"""
-    data = fetch_project_json(target_project_id, session)
-    if not data:
+def encode_project(target_project_id):
+    """project_tokenを取得してproject.jsonを数値コードに変換"""
+    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+    meta_res = requests.get(f"https://api.scratch.mit.edu/projects/{target_project_id}", headers=headers, timeout=10)
+    if meta_res.status_code != 200:
         return "999"
 
+    token = meta_res.json().get("project_token")
+    if not token:
+        return "999"
+
+    proj_res = requests.get(f"https://projects.scratch.mit.edu/{target_project_id}?token={token}", headers=headers, timeout=10)
+    if proj_res.status_code != 200:
+        return "999"
+
+    data = proj_res.json()
     encoded_list = []
 
     for target in data.get("targets", []):
         if target.get("isStage"):
             continue
-        
-        blocks = target.get("blocks", {})
-        for block_id, block in blocks.items():
+        for block in target.get("blocks", {}).values():
             if not isinstance(block, dict):
                 continue
             opcode = block.get("opcode")
@@ -96,53 +106,41 @@ def encode_project(target_project_id, session=None):
     return result[:250] if result else "998"
 
 def scratch_worker():
-    """HTTP監視＋送信時のみWebSocket接続する安定版ループ"""
-    session = None
     last_heartbeat = 0
+    print("超軽量モードでクラウド変数の監視を開始しました！", flush=True)
 
     while True:
         try:
-            if session is None:
-                print("session_id を使用してScratchにログイン中...", flush=True)
-                session = scratch3.login_by_id(SESSION_ID, username=USERNAME)
-                print("ログイン完了！クラウド変数の監視を開始します！", flush=True)
-
-            # 公式クラウドログAPIから直接最新の REQUEST_ID を取得
             req_val = get_cloud_var_http(HOST_PROJECT_ID, "REQUEST_ID")
 
-            if time.time() - last_heartbeat > 30:
-                print(f"[稼働中] 現在の REQUEST_ID = {req_val}", flush=True)
+            if time.time() - last_heartbeat > 20:
+                print(f"[稼働中] REQUEST_ID = {req_val}", flush=True)
                 last_heartbeat = time.time()
 
-            if req_val and req_val != "0" and req_val != "None":
-                print(f"プロジェクトID {req_val} の解析リクエストを受信！", flush=True)
-                encoded_data = encode_project(req_val, session)
+            if req_val and req_val not in ("0", "None", ""):
+                print(f"リクエスト受信: {req_val}", flush=True)
+                encoded_data = encode_project(req_val)
                 print(f"送信データ: {encoded_data}", flush=True)
 
-                # 書き込む瞬間だけ新しくクラウド接続を開く
-                conn = session.connect_cloud(HOST_PROJECT_ID)
-                time.sleep(0.3)
-                conn.set_var("PROGRAM_DATA", encoded_data)
-                time.sleep(0.5)
-                conn.set_var("REQUEST_ID", "0")
-                conn.disconnect()
-                print("Scratchへの送信が完了しました！", flush=True)
+                set_cloud_vars_ws(HOST_PROJECT_ID, {
+                    "PROGRAM_DATA": encoded_data,
+                    "REQUEST_ID": "0"
+                })
+                print("Scratchへの送信完了！", flush=True)
 
-            time.sleep(1.0)
+            time.sleep(1.5)
 
         except Exception as e:
-            print(f"エラー発生、5秒後に再試行します: {e}", flush=True)
+            print(f"エラー発生、5秒後に再試行: {e}", flush=True)
             traceback.print_exc()
-            session = None
             time.sleep(5)
 
 @app.route("/")
 def health_check():
-    return "Scratch Emulator Server is Running!"
+    return "OK"
 
 if __name__ == "__main__":
     t = threading.Thread(target=scratch_worker, daemon=True)
     t.start()
-    
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
