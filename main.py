@@ -23,6 +23,19 @@ OPCODE_MAP = {
     "control_forever": "21",
 }
 
+def get_cloud_var_http(project_id, var_name):
+    """Scratch公式のクラウドログAPIから最新の変数値を取得する（切断されない）"""
+    url = f"https://clouddata.scratch.mit.edu/logs?projectid={project_id}&limit=20&offset=0"
+    headers = {"User-Agent": "Mozilla/5.0"}
+    res = requests.get(url, headers=headers, timeout=10)
+    if res.status_code == 200:
+        logs = res.json()
+        target_name = f"☁ {var_name}"
+        for entry in logs:
+            if entry.get("name") == target_name or entry.get("name") == var_name:
+                return str(entry.get("value", "0"))
+    return "0"
+
 def fetch_project_json(target_project_id, session=None):
     """Scratch APIからproject_tokenを取得してproject.jsonをダウンロードする"""
     headers = {
@@ -94,10 +107,9 @@ def scratch_worker():
                 session = scratch3.login_by_id(SESSION_ID, username=USERNAME)
                 print("ログイン完了！クラウド変数の監視を開始します！", flush=True)
 
-            # WebSocketではなくHTTP経由で最新のクラウド変数を取得（1分で切れない）
-            req_val = str(scratch3.get_var(HOST_PROJECT_ID, "REQUEST_ID"))
+            # 公式クラウドログAPIから直接最新の REQUEST_ID を取得
+            req_val = get_cloud_var_http(HOST_PROJECT_ID, "REQUEST_ID")
 
-            # 30秒ごとに生存ログを出す（止まっていないことの確認用）
             if time.time() - last_heartbeat > 30:
                 print(f"[稼働中] 現在の REQUEST_ID = {req_val}", flush=True)
                 last_heartbeat = time.time()
@@ -107,7 +119,7 @@ def scratch_worker():
                 encoded_data = encode_project(req_val, session)
                 print(f"送信データ: {encoded_data}", flush=True)
 
-                # 書き込む瞬間だけ新しくクラウド接続を開く（切断エラー防止）
+                # 書き込む瞬間だけ新しくクラウド接続を開く
                 conn = session.connect_cloud(HOST_PROJECT_ID)
                 time.sleep(0.3)
                 conn.set_var("PROGRAM_DATA", encoded_data)
